@@ -1019,6 +1019,7 @@ bool start_game_session(const RomEntry &rom)
     }
 
     emu_hal::audio_start(kAudioRate);
+    emu_hal::audio_set_boost(300);
 
     build_play_screen();
     apply_orientation_surface(emu_hal::ext_pad_is_connected(), false);
