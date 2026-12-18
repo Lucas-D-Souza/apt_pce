@@ -32,7 +32,7 @@ constexpr const char *kRomDir    = "/sdcard/roms/pce";
 constexpr const char *kSaveDir   = "/sdcard/saves/pce";
 constexpr uint32_t    kAudioRate = 22050;
 
-// Janela de video fixa 320x280 (coordenadas pares para CO5300)
+// Geometria Retrato: 320x280 (coordenadas pares para CO5300)
 constexpr int kDstW       = 320;
 constexpr int kDstH       = 280;
 constexpr int kSliceDstH  = 20;
@@ -40,38 +40,59 @@ constexpr int kSliceCount = kDstH / kSliceDstH; // 14 fatias
 constexpr int kVideoX     = 44;
 constexpr int kVideoY     = 44;
 
+// Geometria Paisagem: 448x392 (1,75x exato para 256x224, 90° anti-horario, botoes no topo)
+// Reaproveita os mesmos buffers DMA (392 * 14 = 5488 px <= 320 * 20 = 6400 px)
+constexpr int kLandW       = 448; // 256 * 7 / 4 (ao longo de py fisico)
+constexpr int kLandH       = 392; // 224 * 7 / 4 (ao longo de px fisico)
+constexpr int kLandPxStart = 8;   // 8..400 (par)
+constexpr int kLandPyStart = 26;  // 26..474 (par)
+constexpr int kLandSlicePy = 14;  // 2 grupos de 7 linhas fisicas (par)
+constexpr int kLandSlices  = kLandW / kLandSlicePy; // 32 fatias
+constexpr int kMaxEffH     = 224;
+constexpr int kMaxLandCols = 16;  // w<=352 e slice=14 -> span <= 12 colunas
+
+static constexpr uint8_t kMap7to4[7] = {0, 0, 1, 2, 2, 3, 3};
+
 struct RomEntry {
     std::string filename;
     std::string display_name;
     std::string full_path;
 };
 
-// Buffers de video e tabelas de escala em SRAM interna
-DRAM_ATTR uint16_t s_pal_be[256]    = {};
-DRAM_ATTR uint16_t s_xmap[kDstW]    = {};
-DRAM_ATTR uint16_t s_ymap[kDstH]    = {};
+// Paleta, LUTs e buffer de transposicao em DRAM (evita cache thrashing na PSRAM)
+DRAM_ATTR uint16_t s_pal_be[256]                     = {};
+DRAM_ATTR uint16_t s_xmap[kDstW]                     = {};
+DRAM_ATTR uint16_t s_ymap[kDstH]                     = {};
+DRAM_ATTR uint16_t s_land_xmap[kLandW]               = {};
+DRAM_ATTR uint16_t s_land_ymap[kLandH]               = {};
+DRAM_ATTR uint8_t  s_land_cols[kMaxLandCols][kMaxEffH] = {};
 
-uint8_t  *s_raw_vidbuf = nullptr; // Inclui margem de 16 bytes antes/depois
+uint8_t  *s_raw_vidbuf = nullptr; // Inclui margem de 16 bytes antes/depois (PSRAM)
 uint8_t  *s_pce_vidbuf = nullptr; // Aponta para s_raw_vidbuf + 16
 uint16_t *s_dma_buf[2] = {nullptr, nullptr};
 int       s_dma_idx    = 0;
 
-int s_src_w      = 0;
-int s_src_h      = 0;
-int s_cached_w   = 0;
-int s_cached_h   = 0;
+int s_src_w    = 0;
+int s_src_h    = 0;
+int s_cached_w = 0;
+int s_cached_h = 0;
 
 // Estado do emulador
 std::vector<RomEntry> s_roms;
 std::string           s_cur_rom_base;
-int                   s_volume_pct = 75;
+std::atomic<int>      s_volume_pct{75};
 bool                  s_pce_inited = false;
 
 std::atomic<bool>     s_running{false};
 std::atomic<bool>     s_paused{false};
+std::atomic<bool>     s_landscape{false};
+std::atomic<bool>     s_emu_is_paused{false};
+std::atomic<bool>     s_clear_screen_req{false};
 std::atomic<bool>     s_exit_game{false};
 std::atomic<bool>     s_exit_factory{false};
 std::atomic<bool>     s_menu_req{false};
+std::atomic<bool>     s_resume_req{false};
+std::atomic<bool>     s_reset_req{false};
 std::atomic<int>      s_launch_idx{-1};
 std::atomic<uint8_t>  s_pad_state{0};
 
@@ -80,19 +101,24 @@ TaskHandle_t          s_audio_task = nullptr;
 TaskHandle_t          s_input_task = nullptr;
 
 // Timing do osd_vsync
-int64_t s_next_frame_us = 0;
-int     s_skip_frames   = 0;
-bool    s_draw_frame    = true;
+int64_t  s_next_frame_us     = 0;
+int      s_consecutive_skips = 0;
+bool     s_draw_frame        = true;
+uint32_t s_yield_ctr         = 0;
 
 // Objetos LVGL
-lv_obj_t *s_scr_menu   = nullptr;
-lv_obj_t *s_scr_play   = nullptr;
-lv_obj_t *s_pause_ov   = nullptr;
-lv_obj_t *s_lbl_vol    = nullptr;
-lv_obj_t *s_lbl_status = nullptr;
+lv_obj_t *s_scr_menu       = nullptr;
+lv_obj_t *s_scr_play       = nullptr;
+lv_obj_t *s_pause_ov       = nullptr;
+lv_obj_t *s_lbl_menu_sub   = nullptr;
+lv_obj_t *s_lbl_menu_ctrl  = nullptr;
+lv_obj_t *s_lbl_menu_pair  = nullptr;
+lv_obj_t *s_lbl_vol        = nullptr;
+lv_obj_t *s_lbl_pause_ctrl = nullptr;
+lv_obj_t *s_lbl_status     = nullptr;
 
 // ============================================================
-// UTILITARIOS DE ARQUIVOS E PALETA
+// UTILITARIOS DE ARQUIVOS, PALETA E LABELS
 // ============================================================
 void ensure_dir(const char *path)
 {
@@ -163,8 +189,36 @@ void build_pce_palette(void)
     free(pal);
 }
 
+void update_menu_ctrl_labels(void)
+{
+    bool en   = emu_hal::ext_pad_is_enabled();
+    bool conn = emu_hal::ext_pad_is_connected();
+    bool pair = emu_hal::ext_pad_is_pairing();
+
+    if (s_lbl_menu_sub) {
+        const char *cst = pair ? "Pareando..." : (conn ? "Ctrl OK" : (en ? "Aguard. Ctrl" : "Touch"));
+        lv_label_set_text_fmt(s_lbl_menu_sub, "%s  |  Bat: %u%%",
+                              cst, (unsigned)emu_hal::get_battery_percent());
+    }
+    if (s_lbl_menu_ctrl) {
+        lv_label_set_text(s_lbl_menu_ctrl, en ? "Ctrl Ext: ON" : "Ctrl Ext: OFF");
+    }
+    if (s_lbl_menu_pair) {
+        lv_label_set_text(s_lbl_menu_pair, pair ? "Pareando..." : "Parear");
+    }
+}
+
+void update_pause_ctrl_label(void)
+{
+    if (!s_lbl_pause_ctrl) return;
+    const char *st = emu_hal::ext_pad_is_pairing() ? "Pareando..."
+                   : (emu_hal::ext_pad_is_connected() ? "OK"
+                   : (emu_hal::ext_pad_is_enabled() ? "ON" : "OFF"));
+    lv_label_set_text_fmt(s_lbl_pause_ctrl, "Ctrl Ext: %s (Toque p/ Parear)", st);
+}
+
 // ============================================================
-// PIPELINE DE VIDEO DINAMICO (256..352 x 224..242 -> 320x280)
+// PIPELINE DE VIDEO: RETRATO (320x280) E PAISAGEM (448x392)
 // ============================================================
 void rebuild_scale_lut(int w, int h)
 {
@@ -176,14 +230,23 @@ void rebuild_scale_lut(int w, int h)
     s_cached_w = w;
     s_cached_h = h;
 
+    int eff_h  = (h > kMaxEffH) ? kMaxEffH : h;
+    int crop_y = (h - eff_h) / 2;
+
+    // Retrato 320x280
     for (int dx = 0; dx < kDstW; dx++) {
         s_xmap[dx] = static_cast<uint16_t>((dx * w) / kDstW);
     }
-
-    int eff_h  = (h > 224) ? 224 : h;
-    int crop_y = (h - eff_h) / 2;
     for (int dy = 0; dy < kDstH; dy++) {
         s_ymap[dy] = static_cast<uint16_t>(crop_y + (dy * eff_h) / kDstH);
+    }
+
+    // Paisagem 448x392
+    for (int lx = 0; lx < kLandW; lx++) {
+        s_land_xmap[lx] = static_cast<uint16_t>((lx * w) / kLandW);
+    }
+    for (int ly = 0; ly < kLandH; ly++) {
+        s_land_ymap[ly] = static_cast<uint16_t>((ly * eff_h) / kLandH);
     }
 }
 
@@ -213,16 +276,8 @@ inline void IRAM_ATTR expand_line_lut(const uint8_t *src, uint16_t *dst)
     }
 }
 
-void pce_blit_frame(void)
+void pce_blit_portrait(void)
 {
-    if (!s_pce_vidbuf || !s_dma_buf[0] || !s_dma_buf[1]) return;
-
-    int w = (s_src_w > 0) ? s_src_w : 256;
-    int h = (s_src_h > 0) ? s_src_h : 224;
-    if (w != s_cached_w || h != s_cached_h) {
-        rebuild_scale_lut(w, h);
-    }
-
     const bool fast_256 = (s_cached_w == 256);
 
     for (int slice = 0; slice < kSliceCount; slice++) {
@@ -251,8 +306,223 @@ void pce_blit_frame(void)
     }
 }
 
+void IRAM_ATTR pce_blit_landscape(void)
+{
+    const uint16_t *pal = s_pal_be;
+    int eff_h  = (s_cached_h > kMaxEffH) ? kMaxEffH : s_cached_h;
+    int crop_y = (s_cached_h - eff_h) / 2;
+    const uint8_t *src_origin = s_pce_vidbuf + crop_y * XBUF_WIDTH;
+    const bool fast_256_224 = (s_cached_w == 256 && eff_h == 224);
+
+    for (int slice = 0; slice < kLandSlices; slice++) {
+        uint16_t *out = s_dma_buf[s_dma_idx];
+        s_dma_idx ^= 1;
+
+        int py_off  = slice * kLandSlicePy;
+        int prev_sx = -1;
+        uint16_t *dst_row = out;
+
+        if (fast_256_224) {
+            int sx_base = (kLandSlices - 1 - slice) * 8;
+
+            // Transpoe 8 colunas contiguas da PSRAM para DRAM (1 acesso de cache por 8 pixels)
+            const uint8_t *row_ptr = src_origin + sx_base;
+            for (int y = 0; y < 224; y++) {
+                s_land_cols[0][y] = row_ptr[0];
+                s_land_cols[1][y] = row_ptr[1];
+                s_land_cols[2][y] = row_ptr[2];
+                s_land_cols[3][y] = row_ptr[3];
+                s_land_cols[4][y] = row_ptr[4];
+                s_land_cols[5][y] = row_ptr[5];
+                s_land_cols[6][y] = row_ptr[6];
+                s_land_cols[7][y] = row_ptr[7];
+                row_ptr += XBUF_WIDTH;
+            }
+
+            for (int r = 0; r < kLandSlicePy; r++) {
+                int lx = (kLandW - 1) - (py_off + r);
+                int sx = (lx / 7) * 4 + kMap7to4[lx % 7];
+
+                if (sx == prev_sx && r > 0) {
+                    memcpy(dst_row, dst_row - kLandH, kLandH * sizeof(uint16_t));
+                } else {
+                    const uint8_t *col = s_land_cols[sx - sx_base];
+                    uint16_t *d = dst_row;
+                    for (int i = 0; i < 224; i += 4) {
+                        uint16_t p0 = pal[col[i + 0]];
+                        uint16_t p1 = pal[col[i + 1]];
+                        uint16_t p2 = pal[col[i + 2]];
+                        uint16_t p3 = pal[col[i + 3]];
+                        d[0] = p0;
+                        d[1] = p0;
+                        d[2] = p1;
+                        d[3] = p2;
+                        d[4] = p2;
+                        d[5] = p3;
+                        d[6] = p3;
+                        d += 7;
+                    }
+                    prev_sx = sx;
+                }
+                dst_row += kLandH;
+            }
+        } else {
+            // Caminho generico para resolucoes 320/336/352 ou alturas < 224
+            int lx_min = (kLandW - 1) - (py_off + kLandSlicePy - 1);
+            int lx_max = (kLandW - 1) - py_off;
+            int sx_min = s_land_xmap[lx_min];
+            int sx_max = s_land_xmap[lx_max];
+            int span   = sx_max - sx_min + 1;
+            if (span > kMaxLandCols) span = kMaxLandCols;
+
+            const uint8_t *row_ptr = src_origin + sx_min;
+            for (int y = 0; y < eff_h; y++) {
+                for (int c = 0; c < span; c++) {
+                    s_land_cols[c][y] = row_ptr[c];
+                }
+                row_ptr += XBUF_WIDTH;
+            }
+
+            for (int r = 0; r < kLandSlicePy; r++) {
+                int lx = (kLandW - 1) - (py_off + r);
+                int sx = s_land_xmap[lx];
+
+                if (sx == prev_sx && r > 0) {
+                    memcpy(dst_row, dst_row - kLandH, kLandH * sizeof(uint16_t));
+                } else {
+                    int cidx = sx - sx_min;
+                    if (cidx >= span) cidx = span - 1;
+                    const uint8_t *col = s_land_cols[cidx];
+                    for (int ly = 0; ly < kLandH; ly++) {
+                        dst_row[ly] = pal[col[s_land_ymap[ly]]];
+                    }
+                    prev_sx = sx;
+                }
+                dst_row += kLandH;
+            }
+        }
+
+        int py0 = kLandPyStart + py_off;
+        emu_hal::display_draw_bitmap(kLandPxStart, py0,
+                                     kLandPxStart + kLandH, py0 + kLandSlicePy, out);
+    }
+}
+
+void pce_blit_frame(void)
+{
+    if (!s_pce_vidbuf || !s_dma_buf[0] || !s_dma_buf[1]) return;
+
+    int w = (s_src_w > 0) ? s_src_w : 256;
+    int h = (s_src_h > 0) ? s_src_h : 224;
+    if (w != s_cached_w || h != s_cached_h) {
+        rebuild_scale_lut(w, h);
+    }
+
+    if (s_landscape.load(std::memory_order_relaxed)) {
+        pce_blit_landscape();
+    } else {
+        pce_blit_portrait();
+    }
+}
+
 // ============================================================
-// TASKS: AUDIO PSG (CORE 0), MULTI-TOUCH (CORE 0) E EMULACAO (CORE 1)
+// SINCRONIZACAO DE PAUSA E ORIENTACAO (CORE 0 <-> CORE 1)
+// ============================================================
+void wait_if_paused_core1(void)
+{
+    if (!s_paused.load(std::memory_order_acquire)) {
+        s_emu_is_paused.store(false, std::memory_order_release);
+        return;
+    }
+
+    while (s_paused.load(std::memory_order_acquire) &&
+           s_running.load(std::memory_order_acquire)) {
+        s_emu_is_paused.store(true, std::memory_order_release);
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+
+    s_emu_is_paused.store(false, std::memory_order_release);
+    if (s_reset_req.exchange(false, std::memory_order_acq_rel)) {
+        ResetPCE(true);
+    }
+    if (s_clear_screen_req.exchange(false, std::memory_order_acq_rel)) {
+        emu_hal::display_clear_black();
+    }
+    s_next_frame_us = esp_timer_get_time();
+}
+
+void pause_emu_sync(void)
+{
+    s_paused.store(true, std::memory_order_release);
+    if (s_emu_task) {
+        int waited = 0;
+        while (!s_emu_is_paused.load(std::memory_order_acquire) && waited < 500) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            waited += 5;
+        }
+        if (waited >= 500) {
+            ESP_LOGW(kTag, "Timeout aguardando emu_task pausar");
+        }
+    }
+    emu_hal::display_wait_flush();
+}
+
+void apply_orientation_surface(bool landscape, bool lvgl_already_paused)
+{
+    s_landscape.store(landscape, std::memory_order_relaxed);
+    if (landscape) {
+        if (!lvgl_already_paused) {
+            emu_hal::display_pause_lvgl(true);
+        }
+        s_clear_screen_req.store(true, std::memory_order_release);
+    } else {
+        if (lvgl_already_paused) {
+            emu_hal::display_pause_lvgl(false);
+        }
+        if (emu_hal::display_lock(300)) {
+            if (s_pause_ov) lv_obj_add_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
+            if (s_scr_play) lv_obj_invalidate(s_scr_play);
+            emu_hal::display_unlock();
+        }
+        vTaskDelay(pdMS_TO_TICKS(35)); // Garante redesenho dos botoes touch antes de pausar o LVGL
+        emu_hal::display_pause_lvgl(true);
+    }
+}
+
+void set_pause_status(const char *msg)
+{
+    if (s_lbl_status) lv_label_set_text(s_lbl_status, msg);
+}
+
+void resume_game_from_pause(void)
+{
+    if (!emu_hal::display_lock(300)) return;
+    if (s_pause_ov) lv_obj_add_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
+    emu_hal::display_unlock();
+
+    apply_orientation_surface(emu_hal::ext_pad_is_connected(), false);
+    emu_hal::ext_pad_set_status("PCE", false);
+    s_paused.store(false, std::memory_order_release);
+}
+
+void open_pause_menu(void)
+{
+    pause_emu_sync();
+    emu_hal::ext_pad_set_status("PCE", true);
+
+    emu_hal::display_pause_lvgl(false);
+    if (emu_hal::display_lock(300)) {
+        if (s_lbl_vol) lv_label_set_text_fmt(s_lbl_vol, "Volume: %d%%", s_volume_pct.load());
+        update_pause_ctrl_label();
+        set_pause_status("Jogo pausado");
+        if (s_pause_ov) lv_obj_remove_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
+        if (s_scr_play) lv_obj_invalidate(s_scr_play);
+        emu_hal::display_unlock();
+    }
+}
+
+// ============================================================
+// TASKS: AUDIO PSG (CORE 0), TOUCH + ESP-NOW (CORE 0) E EMU (CORE 1)
 // ============================================================
 void audio_task_fn(void *)
 {
@@ -267,7 +537,7 @@ void audio_task_fn(void *)
 
         psg_update(buf, kFrames, 0xFF);
 
-        int vol = s_volume_pct;
+        int vol = s_volume_pct.load(std::memory_order_relaxed);
         if (vol <= 0) {
             memset(buf, 0, sizeof(buf));
         } else if (vol < 100) {
@@ -286,12 +556,21 @@ void audio_task_fn(void *)
 void input_poll_task_fn(void *)
 {
     EmuTouchPoint pts[5];
-    bool prev_menu = false;
+    bool prev_menu     = false;
+    bool prev_ext_menu = false;
 
     while (s_running.load(std::memory_order_relaxed)) {
         if (emu_hal::poll_menu_hw_button()) {
             s_menu_req.store(true);
         }
+
+        // Botoes do controle externo ESP-NOW (BACKSPACE abre/fecha pausa em qualquer modo)
+        uint16_t ext = emu_hal::ext_pad_get_buttons();
+        bool ext_menu = (ext & APT_BTN_MENU) != 0;
+        if (ext_menu && !prev_ext_menu) {
+            s_menu_req.store(true);
+        }
+        prev_ext_menu = ext_menu;
 
         if (s_paused.load(std::memory_order_relaxed)) {
             s_pad_state.store(0);
@@ -300,46 +579,51 @@ void input_poll_task_fn(void *)
             continue;
         }
 
-        uint8_t n = emu_hal::touch_read_multi(pts, 5);
         uint8_t mask = 0;
+        if (ext & APT_BTN_UP)     mask |= JOY_UP;
+        if (ext & APT_BTN_DOWN)   mask |= JOY_DOWN;
+        if (ext & APT_BTN_LEFT)   mask |= JOY_LEFT;
+        if (ext & APT_BTN_RIGHT)  mask |= JOY_RIGHT;
+        if (ext & APT_BTN_B)      mask |= JOY_B;      // Botao II
+        if (ext & APT_BTN_A)      mask |= JOY_A;      // Botao I
+        if (ext & APT_BTN_START)  mask |= JOY_RUN;
+        if (ext & APT_BTN_SELECT) mask |= JOY_SELECT;
+
         bool menu_hit = false;
 
-        for (uint8_t i = 0; i < n; i++) {
-            int tx = pts[i].x;
-            int ty = pts[i].y;
+        // No modo retrato, soma tambem os controles multi-touch na tela
+        if (!s_landscape.load(std::memory_order_relaxed)) {
+            uint8_t n = emu_hal::touch_read_multi(pts, 5);
+            for (uint8_t i = 0; i < n; i++) {
+                int tx = pts[i].x;
+                int ty = pts[i].y;
 
-            // Barra superior: SELECT | MENU | RUN (y < 44)
-            if (ty < 44) {
-                if (tx < 152) {
-                    mask |= JOY_SELECT;
-                } else if (tx <= 258) {
-                    menu_hit = true;
-                } else {
-                    mask |= JOY_RUN;
+                if (ty < 44) {
+                    if (tx < 152)       mask |= JOY_SELECT;
+                    else if (tx <= 258) menu_hit = true;
+                    else                mask |= JOY_RUN;
+                    continue;
                 }
-                continue;
-            }
 
-            // Controles abaixo do video (y >= 328)
-            if (ty >= 328) {
-                if (tx < 195) {
-                    int dx = tx - 98;
-                    int dy = ty - 418;
-                    if (dx < -18)      mask |= JOY_LEFT;
-                    else if (dx > 18)  mask |= JOY_RIGHT;
-                    if (dy < -18)      mask |= JOY_UP;
-                    else if (dy > 18)  mask |= JOY_DOWN;
-                } else {
-                    // Botao II (JOY_B) em (256, 444) e Botao I (JOY_A) em (344, 392)
-                    int dbx = tx - 256, dby = ty - 444;
-                    int dax = tx - 344, day = ty - 392;
-                    bool hit_ii = (dbx * dbx + dby * dby) <= (50 * 50);
-                    bool hit_i  = (dax * dax + day * day) <= (50 * 50);
-                    if (hit_ii) mask |= JOY_B;
-                    if (hit_i)  mask |= JOY_A;
-                    if (!hit_ii && !hit_i) {
-                        if (tx >= 300) mask |= JOY_A;
-                        else           mask |= JOY_B;
+                if (ty >= 328) {
+                    if (tx < 195) {
+                        int dx = tx - 98;
+                        int dy = ty - 418;
+                        if (dx < -18)      mask |= JOY_LEFT;
+                        else if (dx > 18)  mask |= JOY_RIGHT;
+                        if (dy < -18)      mask |= JOY_UP;
+                        else if (dy > 18)  mask |= JOY_DOWN;
+                    } else {
+                        int dbx = tx - 256, dby = ty - 444;
+                        int dax = tx - 344, day = ty - 392;
+                        bool hit_ii = (dbx * dbx + dby * dby) <= (50 * 50);
+                        bool hit_i  = (dax * dax + day * day) <= (50 * 50);
+                        if (hit_ii) mask |= JOY_B;
+                        if (hit_i)  mask |= JOY_A;
+                        if (!hit_ii && !hit_i) {
+                            if (tx >= 300) mask |= JOY_A;
+                            else           mask |= JOY_B;
+                        }
                     }
                 }
             }
@@ -353,18 +637,21 @@ void input_poll_task_fn(void *)
         vTaskDelay(pdMS_TO_TICKS(8));
     }
 
+    s_pad_state.store(0);
     s_input_task = nullptr;
     vTaskDelete(nullptr);
 }
 
 void emu_task_fn(void *)
 {
-    s_next_frame_us = esp_timer_get_time();
-    s_skip_frames   = 0;
-    s_draw_frame    = true;
+    s_next_frame_us     = esp_timer_get_time();
+    s_consecutive_skips = 0;
+    s_draw_frame        = true;
+    s_yield_ctr         = 0;
 
     RunPCE();
 
+    s_emu_is_paused.store(true, std::memory_order_release);
     emu_hal::display_wait_flush();
     s_emu_task = nullptr;
     vTaskDelete(nullptr);
@@ -424,20 +711,49 @@ void build_menu_screen(void)
     lv_label_set_text(hdr, "PC Engine Emu");
     lv_obj_set_style_text_font(hdr, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(hdr, lv_color_hex(0xF97316), 0);
-    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 14);
+    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 12);
 
-    lv_obj_t *sub = lv_label_create(s_scr_menu);
-    char sbuf[64];
-    snprintf(sbuf, sizeof(sbuf), "/sdcard/roms/pce  |  Bat: %u%%",
-             (unsigned)emu_hal::get_battery_percent());
-    lv_label_set_text(sub, sbuf);
-    lv_obj_set_style_text_font(sub, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(sub, lv_color_hex(0x94A3B8), 0);
-    lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 42);
+    s_lbl_menu_sub = lv_label_create(s_scr_menu);
+    lv_obj_set_style_text_font(s_lbl_menu_sub, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_lbl_menu_sub, lv_color_hex(0x94A3B8), 0);
+    lv_obj_align(s_lbl_menu_sub, LV_ALIGN_TOP_MID, 0, 38);
+
+    // Barra compacta de controle externo (ESP-NOW)
+    lv_obj_t *b_ctrl = lv_button_create(s_scr_menu);
+    lv_obj_set_pos(b_ctrl, 24, 62);
+    lv_obj_set_size(b_ctrl, 186, 36);
+    lv_obj_set_style_radius(b_ctrl, 10, 0);
+    lv_obj_set_style_bg_color(b_ctrl, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_shadow_width(b_ctrl, 0, 0);
+    lv_obj_add_event_cb(b_ctrl, [](lv_event_t *) {
+        emu_hal::haptic_click();
+        emu_hal::ext_pad_set_enabled(!emu_hal::ext_pad_is_enabled());
+        update_menu_ctrl_labels();
+    }, LV_EVENT_CLICKED, nullptr);
+    s_lbl_menu_ctrl = lv_label_create(b_ctrl);
+    lv_obj_set_style_text_font(s_lbl_menu_ctrl, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_lbl_menu_ctrl);
+
+    lv_obj_t *b_pair = lv_button_create(s_scr_menu);
+    lv_obj_set_pos(b_pair, 220, 62);
+    lv_obj_set_size(b_pair, 166, 36);
+    lv_obj_set_style_radius(b_pair, 10, 0);
+    lv_obj_set_style_bg_color(b_pair, lv_color_hex(0xC2410C), 0);
+    lv_obj_set_style_shadow_width(b_pair, 0, 0);
+    lv_obj_add_event_cb(b_pair, [](lv_event_t *) {
+        emu_hal::haptic_click();
+        emu_hal::ext_pad_start_pairing(15000);
+        update_menu_ctrl_labels();
+    }, LV_EVENT_CLICKED, nullptr);
+    s_lbl_menu_pair = lv_label_create(b_pair);
+    lv_obj_set_style_text_font(s_lbl_menu_pair, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_lbl_menu_pair);
+
+    update_menu_ctrl_labels();
 
     lv_obj_t *list = lv_obj_create(s_scr_menu);
-    lv_obj_set_size(list, 376, 366);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 68);
+    lv_obj_set_size(list, 376, 326);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 106);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_pad_all(list, 4, 0);
@@ -456,7 +772,7 @@ void build_menu_screen(void)
     } else {
         for (size_t i = 0; i < s_roms.size(); i++) {
             lv_obj_t *btn = lv_button_create(list);
-            lv_obj_set_size(btn, lv_pct(100), 50);
+            lv_obj_set_size(btn, lv_pct(100), 48);
             lv_obj_set_style_radius(btn, 12, 0);
             lv_obj_set_style_bg_color(btn, lv_color_hex(0x111827), 0);
             lv_obj_set_style_border_color(btn, lv_color_hex(0x1E293B), 0);
@@ -495,38 +811,6 @@ void build_menu_screen(void)
     lv_screen_load(s_scr_menu);
     if (old) lv_obj_delete(old);
     emu_hal::display_unlock();
-}
-
-void set_pause_status(const char *msg)
-{
-    if (s_lbl_status) lv_label_set_text(s_lbl_status, msg);
-}
-
-void resume_game_from_pause(void)
-{
-    if (!emu_hal::display_lock(300)) return;
-    if (s_pause_ov) lv_obj_add_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
-    emu_hal::display_unlock();
-
-    emu_hal::display_pause_lvgl(true);
-    pce_blit_frame();
-    s_next_frame_us = esp_timer_get_time();
-    s_paused.store(false);
-}
-
-void open_pause_menu(void)
-{
-    s_paused.store(true);
-    vTaskDelay(pdMS_TO_TICKS(30));
-    emu_hal::display_wait_flush();
-
-    emu_hal::display_pause_lvgl(false);
-    if (emu_hal::display_lock(300)) {
-        if (s_lbl_vol) lv_label_set_text_fmt(s_lbl_vol, "Volume: %d%%", s_volume_pct);
-        set_pause_status("Jogo pausado");
-        if (s_pause_ov) lv_obj_remove_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
-        emu_hal::display_unlock();
-    }
 }
 
 void build_play_screen(void)
@@ -578,14 +862,14 @@ void build_play_screen(void)
 
     // Overlay de Pausa
     s_pause_ov = lv_obj_create(s_scr_play);
-    lv_obj_set_size(s_pause_ov, 340, 380);
+    lv_obj_set_size(s_pause_ov, 350, 416);
     lv_obj_center(s_pause_ov);
     lv_obj_set_style_bg_color(s_pause_ov, lv_color_hex(0x0F172A), 0);
     lv_obj_set_style_border_color(s_pause_ov, lv_color_hex(0xF97316), 0);
     lv_obj_set_style_border_width(s_pause_ov, 2, 0);
     lv_obj_set_style_radius(s_pause_ov, 18, 0);
-    lv_obj_set_style_pad_all(s_pause_ov, 12, 0);
-    lv_obj_set_style_pad_row(s_pause_ov, 7, 0);
+    lv_obj_set_style_pad_all(s_pause_ov, 10, 0);
+    lv_obj_set_style_pad_row(s_pause_ov, 6, 0);
     lv_obj_set_flex_flow(s_pause_ov, LV_FLEX_FLOW_COLUMN);
     lv_obj_add_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
 
@@ -596,7 +880,7 @@ void build_play_screen(void)
 
     auto add_pbtn = [&](const char *txt, uint32_t col, lv_event_cb_t cb) -> lv_obj_t * {
         lv_obj_t *b = lv_button_create(s_pause_ov);
-        lv_obj_set_size(b, lv_pct(100), 40);
+        lv_obj_set_size(b, lv_pct(100), 36);
         lv_obj_set_style_radius(b, 10, 0);
         lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
@@ -609,12 +893,19 @@ void build_play_screen(void)
     };
 
     add_pbtn("Continuar", 0x059669, [](lv_event_t *) {
-        resume_game_from_pause();
+        s_resume_req.store(true);
     });
 
     s_lbl_vol = add_pbtn("Volume: 75%", 0x1E293B, [](lv_event_t *) {
-        s_volume_pct = (s_volume_pct + 25) % 125;
-        if (s_lbl_vol) lv_label_set_text_fmt(s_lbl_vol, "Volume: %d%%", s_volume_pct);
+        int v = (s_volume_pct.load() + 25) % 125;
+        s_volume_pct.store(v);
+        if (s_lbl_vol) lv_label_set_text_fmt(s_lbl_vol, "Volume: %d%%", v);
+    });
+
+    s_lbl_pause_ctrl = add_pbtn("Ctrl Ext: Parear", 0xC2410C, [](lv_event_t *) {
+        emu_hal::ext_pad_start_pairing(15000);
+        update_pause_ctrl_label();
+        set_pause_status("Aguardando controle (15s)...");
     });
 
     add_pbtn("Salvar Estado", 0x0284C7, [](lv_event_t *) {
@@ -628,8 +919,8 @@ void build_play_screen(void)
     });
 
     add_pbtn("Resetar Jogo", 0x475569, [](lv_event_t *) {
-        ResetPCE(true);
-        resume_game_from_pause();
+        s_reset_req.store(true);
+        s_resume_req.store(true);
     });
 
     add_pbtn("Trocar ROM", 0x92400E, [](lv_event_t *) {
@@ -651,8 +942,8 @@ void build_play_screen(void)
 // ============================================================
 void stop_game_session(void)
 {
-    s_running.store(false);
-    s_paused.store(false);
+    s_running.store(false, std::memory_order_release);
+    s_paused.store(false, std::memory_order_release);
     StopPCE();
 
     while (s_emu_task || s_audio_task || s_input_task) {
@@ -666,6 +957,9 @@ void stop_game_session(void)
         ShutdownPCE();
         s_pce_inited = false;
     }
+
+    s_landscape.store(false, std::memory_order_relaxed);
+    emu_hal::ext_pad_set_status("PCE", true);
 }
 
 bool start_game_session(const RomEntry &rom)
@@ -673,20 +967,24 @@ bool start_game_session(const RomEntry &rom)
     s_cur_rom_base = rom.display_name;
     s_exit_game.store(false);
     s_menu_req.store(false);
+    s_resume_req.store(false);
+    s_reset_req.store(false);
+    s_clear_screen_req.store(false);
+    s_emu_is_paused.store(false);
     s_pad_state.store(0);
     s_src_w    = 256;
     s_src_h    = 224;
     s_cached_w = 0;
     s_cached_h = 0;
 
-    // Aloca framebuffer do PCE com margem de 16 bytes antes e depois
+    // Aloca framebuffer do PCE em PSRAM (~95 KB+) para preservar SRAM interna
     if (!s_raw_vidbuf) {
         size_t vb_sz = static_cast<size_t>(XBUF_WIDTH * (XBUF_HEIGHT + 2) + 32);
         s_raw_vidbuf = static_cast<uint8_t *>(
-            heap_caps_calloc(1, vb_sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            heap_caps_calloc(1, vb_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!s_raw_vidbuf) {
             s_raw_vidbuf = static_cast<uint8_t *>(
-                heap_caps_calloc(1, vb_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                heap_caps_calloc(1, vb_sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         }
         if (s_raw_vidbuf) {
             s_pce_vidbuf = s_raw_vidbuf + 16;
@@ -723,16 +1021,28 @@ bool start_game_session(const RomEntry &rom)
     emu_hal::audio_start(kAudioRate);
 
     build_play_screen();
-    emu_hal::display_pause_lvgl(true);
+    apply_orientation_surface(emu_hal::ext_pad_is_connected(), false);
+    emu_hal::ext_pad_set_status("PCE", false);
 
-    s_paused.store(false);
-    s_running.store(true);
+    s_paused.store(false, std::memory_order_release);
+    s_running.store(true, std::memory_order_release);
 
-    xTaskCreatePinnedToCore(audio_task_fn,      "pce_audio", 4096, nullptr, 5, &s_audio_task, 0);
-    xTaskCreatePinnedToCore(input_poll_task_fn, "pce_input", 4096, nullptr, 4, &s_input_task, 0);
-    xTaskCreatePinnedToCore(emu_task_fn,        "pce_emu",   8192, nullptr, 5, &s_emu_task,   1);
+    BaseType_t ok_aud = xTaskCreatePinnedToCore(audio_task_fn,      "pce_audio", 4096, nullptr, 5, &s_audio_task, 0);
+    BaseType_t ok_inp = xTaskCreatePinnedToCore(input_poll_task_fn, "pce_input", 3072, nullptr, 4, &s_input_task, 0);
+    BaseType_t ok_emu = xTaskCreatePinnedToCore(emu_task_fn,        "pce_emu",   8192, nullptr, 5, &s_emu_task,   1);
 
-    ESP_LOGI(kTag, "PC Engine rodando: %s", rom.display_name.c_str());
+    if (ok_aud != pdPASS || ok_inp != pdPASS || ok_emu != pdPASS) {
+        ESP_LOGE(kTag, "Falha ao criar tasks (aud=%d inp=%d emu=%d, livre=%u B)",
+                 (int)ok_aud, (int)ok_inp, (int)ok_emu,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        stop_game_session();
+        return false;
+    }
+
+    ESP_LOGI(kTag, "PC Engine rodando: %s (land=%d, interno_livre=%u B)",
+             rom.display_name.c_str(),
+             s_landscape.load() ? 1 : 0,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     return true;
 }
 
@@ -752,12 +1062,9 @@ extern "C" uint8_t *osd_gfx_framebuffer(int width, int height)
 
 extern "C" void osd_input_read(uint8_t joypads[8])
 {
-    while (s_paused.load(std::memory_order_relaxed) &&
-           s_running.load(std::memory_order_relaxed)) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
+    wait_if_paused_core1();
 
-    if (!s_running.load(std::memory_order_relaxed)) {
+    if (!s_running.load(std::memory_order_acquire)) {
         StopPCE();
         joypads[0] = 0;
         return;
@@ -768,9 +1075,15 @@ extern "C" void osd_input_read(uint8_t joypads[8])
 
 extern "C" void osd_vsync(void)
 {
-    if (!s_running.load(std::memory_order_relaxed)) {
+    wait_if_paused_core1();
+
+    if (!s_running.load(std::memory_order_acquire)) {
         StopPCE();
         return;
+    }
+
+    if (s_clear_screen_req.exchange(false, std::memory_order_acq_rel)) {
+        emu_hal::display_clear_black();
     }
 
     if (s_draw_frame) {
@@ -784,15 +1097,23 @@ extern "C" void osd_vsync(void)
 
     if (rem_us > 1500) {
         vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(rem_us / 1000)));
-        s_skip_frames = 0;
-    } else if (rem_us < -kFrameUs) {
-        if (s_skip_frames == 0) s_skip_frames = 1;
-        if (rem_us < -kFrameUs * 3) s_next_frame_us = now_us;
-    } else if (s_skip_frames > 0) {
-        s_skip_frames--;
+        s_consecutive_skips = 0;
+        s_yield_ctr = 0;
+        s_draw_frame = true;
+    } else if (rem_us < -kFrameUs && s_consecutive_skips < 3) {
+        s_consecutive_skips++;
+        s_draw_frame = false;
+        if ((++s_yield_ctr & 7U) == 0) {
+            vTaskDelay(1);
+        }
+    } else {
+        if (rem_us < -kFrameUs * 4) s_next_frame_us = now_us;
+        s_consecutive_skips = 0;
+        s_draw_frame = true;
+        if ((++s_yield_ctr & 7U) == 0) {
+            vTaskDelay(1);
+        }
     }
-
-    s_draw_frame = (s_skip_frames == 0);
 }
 
 extern "C" void app_main(void)
@@ -803,6 +1124,7 @@ extern "C" void app_main(void)
     if (!emu_hal::init()) {
         emu_hal::reboot_to_factory();
     }
+    emu_hal::ext_pad_set_status("PCE", true);
 
     apt_splash::SplashScreen splash;
     if (emu_hal::display_lock(500)) {
@@ -825,6 +1147,8 @@ extern "C" void app_main(void)
         emu_hal::display_unlock();
     }
 
+    int ui_ticks = 0;
+
     while (true) {
         if (s_exit_factory.load() && !s_running.load()) {
             emu_hal::reboot_to_factory();
@@ -833,6 +1157,7 @@ extern "C" void app_main(void)
         int launch = s_launch_idx.exchange(-1);
         if (launch >= 0 && launch < static_cast<int>(s_roms.size())) {
             if (!start_game_session(s_roms[launch])) {
+                emu_hal::display_pause_lvgl(false);
                 build_menu_screen();
             }
         }
@@ -842,6 +1167,22 @@ extern "C" void app_main(void)
                 if (s_paused.load()) resume_game_from_pause();
                 else                 open_pause_menu();
             }
+
+            if (s_resume_req.exchange(false)) {
+                if (s_paused.load()) resume_game_from_pause();
+            }
+
+            // Alternancia automatica Retrato <-> Paisagem conforme conexao do controle externo
+            if (!s_paused.load()) {
+                bool want_land = emu_hal::ext_pad_is_connected();
+                if (want_land != s_landscape.load(std::memory_order_relaxed)) {
+                    ESP_LOGI(kTag, "Alternando orientacao -> land=%d", want_land ? 1 : 0);
+                    pause_emu_sync();
+                    apply_orientation_surface(want_land, true);
+                    s_paused.store(false, std::memory_order_release);
+                }
+            }
+
             if (s_exit_game.exchange(false)) {
                 stop_game_session();
                 if (s_exit_factory.load()) {
@@ -850,6 +1191,12 @@ extern "C" void app_main(void)
                 scan_roms();
                 build_menu_screen();
             }
+        } else if ((++ui_ticks % 16) == 0) {
+            if (emu_hal::display_lock(50)) {
+                update_menu_ctrl_labels();
+                emu_hal::display_unlock();
+            }
+            emu_hal::ext_pad_set_status("PCE", true);
         }
 
         vTaskDelay(pdMS_TO_TICKS(30));
